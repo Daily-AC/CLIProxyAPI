@@ -3,6 +3,7 @@ package helps
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -25,14 +26,157 @@ type SensitiveWordMatcher struct {
 	obfuscate func(string) string
 }
 
-// BuildAntigravitySensitiveWordMatcher is BuildSensitiveWordMatcher with per-subword
-// U+034F obfuscation, ported from upstream 9a7e1e6b without its literal replacements.
-func BuildAntigravitySensitiveWordMatcher(words []string) *SensitiveWordMatcher {
-	m := BuildSensitiveWordMatcher(words)
-	if m != nil {
-		m.obfuscate = obfuscateAntigravityPhrase
+type sensitiveWordRule struct {
+	target        string
+	lowerTarget   string
+	replacement   string
+	isReplacement bool
+}
+
+// SensitiveWordConfigCacheKey identifies the words and replacements without delimiter collisions.
+func SensitiveWordConfigCacheKey(words []string, replacements map[string]string) string {
+	var b strings.Builder
+	b.WriteString("w:")
+	b.WriteString(strconv.Itoa(len(words)))
+	b.WriteByte(';')
+	for _, word := range words {
+		b.WriteString(strconv.Itoa(len(word)))
+		b.WriteByte(':')
+		b.WriteString(word)
+		b.WriteByte(';')
 	}
-	return m
+	b.WriteString("|r:")
+	b.WriteString(strconv.Itoa(len(replacements)))
+	b.WriteByte(';')
+	keys := make([]string, 0, len(replacements))
+	for key := range replacements {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := replacements[key]
+		b.WriteString(strconv.Itoa(len(key)))
+		b.WriteByte(':')
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(len(value)))
+		b.WriteByte(':')
+		b.WriteString(value)
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// BuildAntigravitySensitiveWordMatcher combines literal replacements and
+// per-subword U+034F obfuscation in one longest-match-first pass.
+func BuildAntigravitySensitiveWordMatcher(words []string, replacements map[string]string) *SensitiveWordMatcher {
+	if len(replacements) == 0 {
+		matcher := BuildSensitiveWordMatcher(words)
+		if matcher != nil {
+			matcher.obfuscate = obfuscateAntigravityPhrase
+		}
+		return matcher
+	}
+
+	var rules []sensitiveWordRule
+	var replacementRules []sensitiveWordRule
+	exactReplacements := make(map[string]string, len(replacements))
+	lowerReplacements := make(map[string]string, len(replacements))
+	seenLower := make(map[string]struct{}, len(words)+len(replacements))
+
+	rawKeys := make([]string, 0, len(replacements))
+	for key := range replacements {
+		rawKeys = append(rawKeys, key)
+	}
+	sort.Strings(rawKeys)
+	for _, rawKey := range rawKeys {
+		target := strings.TrimSpace(rawKey)
+		if target == "" {
+			continue
+		}
+		if _, exists := exactReplacements[target]; !exists || rawKey == target {
+			exactReplacements[target] = replacements[rawKey]
+		}
+		lower := strings.ToLower(target)
+		if _, exists := lowerReplacements[lower]; !exists {
+			lowerReplacements[lower] = replacements[rawKey]
+		}
+		if _, exists := seenLower[lower]; exists {
+			continue
+		}
+		seenLower[lower] = struct{}{}
+		rule := sensitiveWordRule{
+			target:        target,
+			lowerTarget:   lower,
+			replacement:   replacements[rawKey],
+			isReplacement: true,
+		}
+		rules = append(rules, rule)
+		replacementRules = append(replacementRules, rule)
+	}
+
+	for _, rawWord := range words {
+		word := strings.TrimSpace(rawWord)
+		if utf8.RuneCountInString(word) < 2 || strings.Contains(word, zeroWidthSpace) || obfuscateAntigravityPhrase(word) == word {
+			continue
+		}
+		lower := strings.ToLower(word)
+		if _, exists := seenLower[lower]; exists {
+			continue
+		}
+		seenLower[lower] = struct{}{}
+		rules = append(rules, sensitiveWordRule{target: word, lowerTarget: lower})
+	}
+
+	if len(rules) == 0 {
+		return nil
+	}
+	sortRulesLongestFirst(rules)
+	sortRulesLongestFirst(replacementRules)
+
+	escaped := make([]string, len(rules))
+	for i, rule := range rules {
+		escaped[i] = regexp.QuoteMeta(rule.target)
+	}
+	regex, err := regexp.Compile("(?i:" + strings.Join(escaped, "|") + ")")
+	if err != nil {
+		return nil
+	}
+
+	return &SensitiveWordMatcher{
+		regex: regex,
+		obfuscate: func(matched string) string {
+			if replacement, ok := exactReplacements[matched]; ok {
+				return replacement
+			}
+			if replacement, ok := lowerReplacements[strings.ToLower(matched)]; ok {
+				return replacement
+			}
+			for _, rule := range replacementRules {
+				if strings.EqualFold(matched, rule.target) {
+					return rule.replacement
+				}
+			}
+			return obfuscateAntigravityPhrase(matched)
+		},
+	}
+}
+
+func sortRulesLongestFirst(rules []sensitiveWordRule) {
+	sort.SliceStable(rules, func(i, j int) bool {
+		ri := utf8.RuneCountInString(rules[i].target)
+		rj := utf8.RuneCountInString(rules[j].target)
+		if ri != rj {
+			return ri > rj
+		}
+		if len(rules[i].target) != len(rules[j].target) {
+			return len(rules[i].target) > len(rules[j].target)
+		}
+		if rules[i].isReplacement != rules[j].isReplacement {
+			return rules[i].isReplacement
+		}
+		return rules[i].lowerTarget < rules[j].lowerTarget
+	})
 }
 
 // BuildSensitiveWordMatcher compiles a regex from the word list.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -69,6 +70,7 @@ func SaveConfigPreserveComments(configFile string, cfg *Config, migrateV8 ...boo
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-model-alias")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-request-scoped-errors")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-settings")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "antigravity", "sensitive-words-replace")
 	replacePluginConfigsSubtree(original.Content[0], generated.Content[0])
 
 	// Merge generated into original in-place, preserving comments/order of existing nodes.
@@ -200,7 +202,14 @@ func NormalizeCommentIndentation(data []byte) []byte {
 	if !changed {
 		return data
 	}
-	return bytes.Join(lines, []byte("\n"))
+	normalized := bytes.Join(lines, []byte("\n"))
+	// A line starting with # can be part of a multiline scalar. Only use
+	// the normalized text when it represents the same YAML values.
+	var before, after any
+	if yaml.Unmarshal(data, &before) != nil || yaml.Unmarshal(normalized, &after) != nil || !reflect.DeepEqual(before, after) {
+		return data
+	}
+	return normalized
 }
 
 // getOrCreateMapValue finds the value node for a given key in a mapping node.
@@ -362,12 +371,26 @@ func appendPath(path []string, key string) []string {
 	return newPath
 }
 
+func isAntigravitySensitiveWordsReplacePath(path []string) bool {
+	return len(path) >= 2 && path[0] == "antigravity" && path[1] == "sensitive-words-replace"
+}
+
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 	if isPluginConfigsSubtreePath(path) {
 		return false
+	}
+	// Empty strings in this mapping remove phrases and are explicit values.
+	if isAntigravitySensitiveWordsReplacePath(path) {
+		return false
+	}
+	if len(path) == 1 && path[0] == "antigravity" {
+		replacements := yamlPath(node, "sensitive-words-replace")
+		if replacements != nil && replacements.Kind == yaml.MappingNode && len(replacements.Content) > 0 {
+			return false
+		}
 	}
 	if len(path) == 1 && path[0] == "plugins" && node != nil && node.Kind == yaml.MappingNode {
 		configsIdx := findMapKeyIndex(node, "configs")
@@ -429,7 +452,7 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 // pruneKnownDefaultsInNewNode removes default-valued descendants from a new node
 // before it is appended into the destination YAML tree.
 func pruneKnownDefaultsInNewNode(path []string, node *yaml.Node) {
-	if node == nil || isPluginConfigsSubtreePath(path) {
+	if node == nil || isPluginConfigsSubtreePath(path) || isAntigravitySensitiveWordsReplacePath(path) {
 		return
 	}
 
@@ -786,38 +809,79 @@ func pruneMappingToGeneratedKeys(dstRoot, srcRoot *yaml.Node, keyPath ...string)
 		dstRoot.Content[dstIdx+1] = deepCopyNode(srcVal)
 		return
 	}
+	if key == "sensitive-words-replace" {
+		canonicalizeReplacementKeyNodes(dstVal, srcVal)
+		dstVal.Content = pruneMissingMapKeysWithNormalization(dstVal.Content, srcVal.Content, false)
+		return
+	}
 	pruneMissingMapKeys(dstVal, srcVal)
+}
+
+// canonicalizeReplacementKeyNodes reuses the existing YAML nodes when a
+// replacement target was trimmed on load, carrying its comments into the merge.
+func canonicalizeReplacementKeyNodes(dst, src *yaml.Node) {
+	preferred := make(map[string]*yaml.Node, len(dst.Content)/2)
+	for i := 0; i+1 < len(dst.Content); i += 2 {
+		key := dst.Content[i]
+		if key == nil {
+			continue
+		}
+		target := strings.TrimSpace(key.Value)
+		previous := preferred[target]
+		// Match runtime normalization: prefer the canonical spelling, then the
+		// first raw spelling in lexical order.
+		if previous == nil || (previous.Value != target && (key.Value == target || key.Value < previous.Value)) {
+			preferred[target] = key
+		}
+	}
+	for i := 0; i+1 < len(src.Content); i += 2 {
+		target := src.Content[i].Value
+		if key := preferred[target]; key != nil {
+			key.Value = target
+		}
+	}
 }
 
 func pruneMissingMapKeys(dstMap, srcMap *yaml.Node) {
 	if dstMap == nil || srcMap == nil || dstMap.Kind != yaml.MappingNode || srcMap.Kind != yaml.MappingNode {
 		return
 	}
-	keep := make(map[string]struct{}, len(srcMap.Content)/2)
-	for i := 0; i+1 < len(srcMap.Content); i += 2 {
-		keyNode := srcMap.Content[i]
+	dstMap.Content = pruneMissingMapKeysWithNormalization(dstMap.Content, srcMap.Content, true)
+}
+
+func pruneMissingMapKeysWithNormalization(dst, src []*yaml.Node, trimKeys bool) []*yaml.Node {
+	keep := make(map[string]struct{}, len(src)/2)
+	for i := 0; i+1 < len(src); i += 2 {
+		keyNode := src[i]
 		if keyNode == nil {
 			continue
 		}
-		key := strings.TrimSpace(keyNode.Value)
+		key := keyNode.Value
+		if trimKeys {
+			key = strings.TrimSpace(key)
+		}
 		if key == "" {
 			continue
 		}
 		keep[key] = struct{}{}
 	}
-	for i := 0; i+1 < len(dstMap.Content); {
-		keyNode := dstMap.Content[i]
+	for i := 0; i+1 < len(dst); {
+		keyNode := dst[i]
 		if keyNode == nil {
 			i += 2
 			continue
 		}
-		key := strings.TrimSpace(keyNode.Value)
+		key := keyNode.Value
+		if trimKeys {
+			key = strings.TrimSpace(key)
+		}
 		if _, ok := keep[key]; !ok {
-			dstMap.Content = append(dstMap.Content[:i], dstMap.Content[i+2:]...)
+			dst = append(dst[:i], dst[i+2:]...)
 			continue
 		}
 		i += 2
 	}
+	return dst
 }
 
 // shouldPruneNestedMappingKeys reports whether keys missing from src should be pruned from dst.

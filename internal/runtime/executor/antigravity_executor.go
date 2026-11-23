@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
@@ -51,7 +52,10 @@ const (
 
 // AntigravityExecutor proxies requests to the antigravity upstream.
 type AntigravityExecutor struct {
-	cfg *config.Config
+	cfg           *config.Config
+	matcherMu     sync.RWMutex
+	lastWordsKey  string
+	cachedMatcher *helps.SensitiveWordMatcher
 }
 
 // NewAntigravityExecutor creates a new Antigravity executor instance.
@@ -65,12 +69,36 @@ func NewAntigravityExecutor(cfg *config.Config) *AntigravityExecutor {
 	return &AntigravityExecutor{cfg: cfg}
 }
 
-func (e *AntigravityExecutor) obfuscateSensitiveWords(payload []byte) []byte {
-	if e == nil || e.cfg == nil || len(e.cfg.Antigravity.SensitiveWords) == 0 {
-		return payload
+func (e *AntigravityExecutor) getSensitiveWordMatcher() *helps.SensitiveWordMatcher {
+	if e == nil || e.cfg == nil {
+		return nil
 	}
-	matcher := helps.BuildAntigravitySensitiveWordMatcher(e.cfg.Antigravity.SensitiveWords)
-	return helps.ObfuscateSensitiveWordsInSystemInstruction(payload, matcher)
+	words := e.cfg.Antigravity.SensitiveWords
+	replacements := e.cfg.Antigravity.SensitiveWordsReplace
+	if len(words) == 0 && len(replacements) == 0 {
+		return nil
+	}
+	key := helps.SensitiveWordConfigCacheKey(words, replacements)
+	e.matcherMu.RLock()
+	if e.lastWordsKey == key {
+		matcher := e.cachedMatcher
+		e.matcherMu.RUnlock()
+		return matcher
+	}
+	e.matcherMu.RUnlock()
+
+	e.matcherMu.Lock()
+	defer e.matcherMu.Unlock()
+	if e.lastWordsKey == key {
+		return e.cachedMatcher
+	}
+	e.lastWordsKey = key
+	e.cachedMatcher = helps.BuildAntigravitySensitiveWordMatcher(words, replacements)
+	return e.cachedMatcher
+}
+
+func (e *AntigravityExecutor) obfuscateSensitiveWords(payload []byte) []byte {
+	return helps.ObfuscateSensitiveWordsInSystemInstruction(payload, e.getSensitiveWordMatcher())
 }
 
 // Each Antigravity credential gets its own HTTP/1.1 connection pool. Sessions routed

@@ -8,6 +8,26 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
+func TestBuildConfigChangeDetails_AntigravitySensitiveWordsReplaceCountsOnly(t *testing.T) {
+	oldCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitiveWordsReplace: map[string]string{"first target": "old replacement", "first deletion": ""},
+		},
+	}
+	for _, replacements := range []map[string]string{
+		{"first target": "new replacement", "first deletion": ""},
+		{"first target": "old replacement", "second deletion": ""},
+	} {
+		newCfg := oldCfg.CloneForRuntime()
+		newCfg.Antigravity.SensitiveWordsReplace = replacements
+		details := BuildConfigChangeDetails(oldCfg, newCfg)
+		const want = "antigravity.sensitive-words-replace: 2 -> 2"
+		if len(details) != 1 || details[0] != want {
+			t.Fatalf("BuildConfigChangeDetails() = %q, want [%q]", details, want)
+		}
+	}
+}
+
 func TestBuildConfigChangeDetailsClientCodexEnableApplyPatch(t *testing.T) {
 	oldCfg, newCfg := &config.Config{}, &config.Config{}
 	newCfg.Client.Codex.EnableApplyPatch = true

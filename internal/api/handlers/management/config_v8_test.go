@@ -2,6 +2,8 @@ package management
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,55 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"gopkg.in/yaml.v3"
 )
+
+func TestConfigV8_AntigravitySensitiveWordsReplace(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("server: {port: 8317}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{cfg: cfg, configFilePath: path}
+	router := gin.New()
+	router.GET("/v8/management/config/*path", h.ConfigV8)
+	router.PUT("/v8/management/config/*path", h.ConfigV8)
+	router.DELETE("/v8/management/config/*path", h.ConfigV8)
+
+	endpoint := "/v8/management/config/oauth/providers/antigravity/sensitive-words-replace"
+	request := func(method, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, endpoint, strings.NewReader(body)))
+		return w
+	}
+	if w := request(http.MethodPut, `{"Old project":"New project","Remove me":""}`); w.Code != http.StatusOK {
+		t.Fatalf("PUT: status=%d body=%s", w.Code, w.Body.String())
+	}
+	want := map[string]string{"Old project": "New project", "Remove me": ""}
+	if got := h.cfg.Antigravity.SensitiveWordsReplace; !maps.Equal(got, want) {
+		t.Fatalf("runtime replacements = %#v, want %#v", got, want)
+	}
+	w := request(http.MethodGet, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("GET replacements = %#v, want %#v", got, want)
+	}
+
+	if w := request(http.MethodDelete, ""); w.Code != http.StatusOK {
+		t.Fatalf("DELETE: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := request(http.MethodGet, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("GET after DELETE: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
 
 func TestConfigV8MigrationAndLegacyAPI(t *testing.T) {
 	gin.SetMode(gin.TestMode)

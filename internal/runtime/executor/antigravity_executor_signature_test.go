@@ -259,7 +259,10 @@ func TestAntigravityStreamObfuscatesSensitiveSystemInstruction(t *testing.T) {
 	defer server.Close()
 
 	executor := NewAntigravityExecutor(&config.Config{
-		Antigravity:  config.AntigravityConfig{SensitiveWords: []string{"Hermes", "Nous Research"}},
+		Antigravity: config.AntigravityConfig{
+			SensitiveWords:        []string{"Hermes", "Nous Research"},
+			SensitiveWordsReplace: map[string]string{"an intelligent AI assistant": "a coding assistant"},
+		},
 		RequestRetry: 1,
 	})
 	result, errExecute := executor.ExecuteStream(context.Background(), &cliproxyauth.Auth{
@@ -288,9 +291,91 @@ func TestAntigravityStreamObfuscatesSensitiveSystemInstruction(t *testing.T) {
 
 	body := <-captured
 	got := gjson.GetBytes(body, "request.systemInstruction.parts.0.text").String()
-	want := "You are H\u034Fermes Agent, an intelligent AI assistant created by N\u034Fous R\u034Fesearch."
+	want := "You are H\u034Fermes Agent, a coding assistant created by N\u034Fous R\u034Fesearch."
 	if got != want {
 		t.Fatalf("system instruction = %q, want %q; body=%s", got, want, body)
+	}
+}
+
+func TestAntigravitySensitiveWordsReplaceOnlyPreservesToolsAndCountTokens(t *testing.T) {
+	captured := make(chan []byte, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+			return
+		}
+		captured <- body
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == antigravityCountTokensPath {
+			_, _ = w.Write([]byte(`{"totalTokens":42}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}}`))
+	}))
+	defer server.Close()
+
+	cfg, err := config.ParseConfigBytes([]byte(`antigravity:
+  sensitive-words-replace:
+    "Old project": "New project"
+`))
+	if err != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", err)
+	}
+	executor := NewAntigravityExecutor(cfg)
+	matcher := executor.getSensitiveWordMatcher()
+	if matcher == nil || matcher != executor.getSensitiveWordMatcher() {
+		t.Fatal("expected cached matcher reuse")
+	}
+	auth := &cliproxyauth.Auth{
+		Metadata: map[string]any{
+			"access_token": "test-token",
+			"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			"project_id":   "project-1",
+		},
+		Attributes: map[string]string{"base_url": server.URL},
+	}
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-3.6-flash-high",
+		Payload: []byte(`{"model":"gemini-3.6-flash-high","instructions":"Old project. Keep extra instructions intact.","tools":[{"type":"function","name":"project_check","description":"Old project diagnostic tool","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Old project"}]}],"max_output_tokens":128,"stream":false}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+	}
+
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *cliproxyauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+	}{
+		{name: "execute", run: executor.Execute},
+		{name: "count tokens", run: executor.CountTokens},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.run(context.Background(), auth, req, opts); err != nil {
+				t.Fatal(err)
+			}
+			var body []byte
+			select {
+			case body = <-captured:
+			default:
+				t.Fatal("no upstream request captured")
+			}
+			for path, want := range map[string]string{
+				"request.systemInstruction.parts.0.text":             "New project. Keep extra instructions intact.",
+				"request.tools.0.functionDeclarations.0.description": "Old project diagnostic tool",
+				"request.contents.0.parts.0.text":                    "Old project",
+			} {
+				if got := gjson.GetBytes(body, path).String(); got != want {
+					t.Errorf("%s = %q, want %q", path, got, want)
+				}
+			}
+		})
+	}
+
+	cfg.Antigravity.SensitiveWordsReplace["Old project"] = "Updated project"
+	if got := executor.getSensitiveWordMatcher(); got == matcher || got.ObfuscateText("Old project") != "Updated project" {
+		t.Fatal("expected replacement change to invalidate the matcher's cache")
 	}
 }
 

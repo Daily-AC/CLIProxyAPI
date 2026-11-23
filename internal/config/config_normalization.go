@@ -291,6 +291,33 @@ func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
 	return out
 }
 
+// sanitizeAntigravity trims replacement targets and preserves replacement values,
+// including empty strings for phrase deletion.
+func (cfg *Config) sanitizeAntigravity() {
+	replacements := cfg.Antigravity.SensitiveWordsReplace
+	keys := make([]string, 0, len(replacements))
+	for key := range replacements {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var normalized map[string]string
+	for _, rawKey := range keys {
+		target := strings.TrimSpace(rawKey)
+		if target == "" {
+			continue
+		}
+		if _, exists := normalized[target]; exists && rawKey != target {
+			continue
+		}
+		if normalized == nil {
+			normalized = make(map[string]string, len(keys))
+		}
+		normalized[target] = replacements[rawKey]
+	}
+	cfg.Antigravity.SensitiveWordsReplace = normalized
+}
+
 // NormalizeCloakConfig trims strings and removes blank sensitive words.
 func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	if cloak == nil {
