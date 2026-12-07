@@ -100,8 +100,12 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 			if job == nil {
 				continue
 			}
-			if l.manager.beginRefreshJob(ctx, job) {
-				_, _ = l.manager.refreshAuthForRequestAtEpoch(ctx, job.id, "", job.registrationEpoch)
+			if release, ok := l.manager.beginAutoRefreshJob(ctx, job); ok {
+				func() {
+					defer release()
+					refreshCtx := withAutoRefreshPersistDone(withBackgroundRefresh(ctx), release)
+					_, _ = l.manager.refreshAuthForRequestAtEpoch(refreshCtx, job.id, "", job.registrationEpoch)
+				}()
 			}
 			l.manager.finishRefreshJob(job, time.Time{}, false)
 		}
@@ -132,7 +136,7 @@ func (l *authAutoRefreshLoop) rebuild(now time.Time) {
 
 	l.manager.mu.RLock()
 	for id, auth := range l.manager.auths {
-		next, ok := nextRefreshCheckAt(now, auth, l.interval)
+		next, ok := l.manager.nextRefreshCheckAt(now, auth, l.interval)
 		if !ok {
 			continue
 		}
@@ -275,7 +279,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		manager.mu.RUnlock()
 		return
 	}
-	next, shouldSchedule := nextRefreshCheckAt(now, auth, l.interval)
+	next, shouldSchedule := manager.nextRefreshCheckAt(now, auth, l.interval)
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	exec, _ := manager.executorLocked(executorKeyFromAuth(auth))
 	registrationEpoch := auth.RegistrationEpoch
@@ -287,6 +291,13 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	}
 
 	if !shouldRefresh {
+		if !next.After(now) {
+			delay := l.interval
+			if delay <= 0 {
+				delay = refreshCheckInterval
+			}
+			next = now.Add(delay)
+		}
 		l.upsert(authID, next)
 		return
 	}
@@ -300,7 +311,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	if job == nil {
 		manager.mu.RLock()
 		auth = manager.auths[authID]
-		next, shouldSchedule = nextRefreshCheckAt(now, auth, l.interval)
+		next, shouldSchedule = manager.nextRefreshCheckAt(now, auth, l.interval)
 		manager.mu.RUnlock()
 		if shouldSchedule {
 			if !next.After(now) {
@@ -336,7 +347,7 @@ func (l *authAutoRefreshLoop) applyDirty(now time.Time) {
 	for _, authID := range dirty {
 		l.manager.mu.RLock()
 		auth := l.manager.auths[authID]
-		next, ok := nextRefreshCheckAt(now, auth, l.interval)
+		next, ok := l.manager.nextRefreshCheckAt(now, auth, l.interval)
 		l.manager.mu.RUnlock()
 
 		if !ok {
@@ -392,16 +403,55 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	delete(l.index, authID)
 }
 
-func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
+// nextRefreshCheckAt excludes local Codex credentials that cannot renew before
+// evaluating generic expiry-based scheduling. Home can renew without a local RT.
+func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
+	if m.codexAutoRefreshUnavailable(auth, now) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
+		return time.Time{}, false
+	}
+	return nextRefreshCheckAt(now, auth, interval, m.antigravityRefreshPolicy(auth).lead)
+}
+
+func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, override ...string) (time.Time, bool) {
 	if auth == nil {
 		return time.Time{}, false
 	}
-	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) {
 		return time.Time{}, false
+	}
+
+	// Quota-exhausted Devin credentials revalidate upstream status so early
+	// restoration can be detected (issue #6690); their tokens never expire,
+	// so the generic expiry/lead schedule below would drop them entirely.
+	// A custom RefreshEvaluator keeps precedence (matching shouldRefresh),
+	// otherwise an evaluator veto would reschedule an immediately-due entry.
+	if _, hasEvaluator := auth.Runtime.(RefreshEvaluator); hasEvaluator {
+		// Fall through to the evaluator branch below.
+	} else if next, due := devinQuotaRevalidateAt(auth, now); due {
+		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(next) {
+			next = auth.NextRefreshAfter
+		}
+		if !next.After(now) {
+			return now, true
+		}
+		return next, true
 	}
 
 	if !auth.NextRefreshAfter.IsZero() && now.Before(auth.NextRefreshAfter) {
 		return auth.NextRefreshAfter, true
+	}
+
+	if authHasUnchangedRejectedRefreshToken(auth) {
+		if auth.HasValidAccessToken(now) {
+			if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
+				return exp, true
+			}
+			return time.Time{}, false
+		}
+		if auth.Disabled || auth.Status == StatusDisabled {
+			return time.Time{}, false
+		}
+		return now, true
 	}
 
 	if siwcDueAt, hasSIWC, _ := CodexSIWCNeedsRefresh(auth, now); hasSIWC {
@@ -461,6 +511,11 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 
 	provider := strings.ToLower(auth.Provider)
 	lead := ProviderRefreshLead(provider, auth.Runtime)
+	if len(override) > 0 {
+		if d, errParse := time.ParseDuration(override[0]); errParse == nil && d > 0 {
+			lead = &d
+		}
+	}
 	if lead == nil {
 		return time.Time{}, false
 	}

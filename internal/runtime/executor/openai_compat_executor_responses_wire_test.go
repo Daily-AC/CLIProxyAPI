@@ -12,7 +12,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	"github.com/tidwall/gjson"
+	gjson "github.com/MoeForge/moego/ojson"
 )
 
 const responsesWireSSE = "event: response.created\n" +
@@ -154,8 +154,12 @@ func TestOpenAICompatExecutorResponsesWireKeepsChatForOtherCases(t *testing.T) {
 			if *gotPath != "/v1/chat/completions" {
 				t.Fatalf("path = %q, want /v1/chat/completions", *gotPath)
 			}
-			if got := gjson.GetBytes(*gotBody, "messages.0.role").String(); got != "system" {
-				t.Fatalf("messages[0].role = %q, want system: %s", got, *gotBody)
+			wantRole := "developer"
+			if tc.source == "openai" {
+				wantRole = "system"
+			}
+			if got := gjson.GetBytes(*gotBody, "messages.0.role").String(); got != wantRole {
+				t.Fatalf("messages[0].role = %q, want %s: %s", got, wantRole, *gotBody)
 			}
 		})
 	}

@@ -9,12 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
 type codexWebsocketSessionStore struct {
@@ -50,16 +51,22 @@ func (c *websocketConnectionCloser) Close() error {
 }
 
 type codexWebsocketSession struct {
-	sessionID string
+	sessionInstructions helps.CodexInstructionChain
+	sessionID           string
 
 	reqMu sync.Mutex
 
-	connMu                    sync.Mutex
+	connMu sync.Mutex
+	// recoverTransport (under connMu): the current turn belongs to a downstream websocket,
+	// so a transport loss ends the turn but not the downstream socket.
+	recoverTransport          bool
+	turnContext               context.Context // attempt context of the current downstream turn
 	conn                      *websocket.Conn
 	connCloser                *websocketConnectionCloser
 	wsURL                     string
 	authID                    string
 	proxyURL                  string
+	useSIWC                   bool
 	connCfg                   *config.Config
 	hasConnCfg                bool
 	multiAgentV2OptimizedConn *websocket.Conn
@@ -79,6 +86,20 @@ type codexWebsocketSession struct {
 
 	responseStateConn   *websocket.Conn
 	terminalResponseIDs map[string]struct{}
+	// activeResponseID is the newest response known to run, or to have run,
+	// on responseStateConn. The read loop sets it on response.created and on
+	// the terminal event of that same response, before the payload is
+	// delivered downstream. activeResponseTerminal then tells an interrupt
+	// snapshot that the turn already ended even while its read channel is
+	// still awaiting teardown. A duplex socket may also reject a queued
+	// create while another response runs; only the matching id ends the
+	// active response. An empty id means no response.created was seen yet.
+	activeResponseID       string
+	activeResponseTerminal bool
+	duplexPendingCreates   int
+	duplexUnackSteers      int
+	duplexAcceptedSteers   map[string]codexDuplexAcceptedSteer
+	duplexWaitingParent    string
 
 	readerConn *websocket.Conn
 
@@ -91,6 +112,11 @@ type codexWebsocketSession struct {
 	lastEventMu   sync.Mutex
 	lastEventConn *websocket.Conn
 	lastEventType string
+}
+
+type codexDuplexAcceptedSteer struct {
+	parent      string
+	successorID string
 }
 
 type codexWebsocketRead struct {
@@ -117,6 +143,12 @@ func (s *codexWebsocketSession) setActiveLocked(conn *websocket.Conn, ch chan co
 	}
 	s.activeConn = conn
 	s.activeCh = ch
+	s.activeResponseID = ""
+	s.activeResponseTerminal = false
+	s.duplexPendingCreates = 0
+	s.duplexUnackSteers = 0
+	s.duplexAcceptedSteers = nil
+	s.duplexWaitingParent = ""
 	if conn != nil && ch != nil {
 		activeCtx, activeCancel := context.WithCancel(context.Background())
 		s.activeDone = activeCtx.Done()
@@ -130,14 +162,81 @@ func (s *codexWebsocketSession) activate(conn *websocket.Conn) chan codexWebsock
 	}
 	ch := make(chan codexWebsocketRead, 4096)
 	s.activeMu.Lock()
-	defer s.activeMu.Unlock()
 	if s.terminalConn == conn && s.terminalErr != nil {
-		ch <- codexWebsocketRead{conn: conn, err: s.terminalErr}
+		errTerminal := s.terminalErr
+		s.activeMu.Unlock()
+		ch <- codexWebsocketRead{conn: conn, err: errTerminal}
 		close(ch)
 		return ch
 	}
 	s.setActiveLocked(conn, ch)
+	s.activeMu.Unlock()
+	extendCodexWebsocketReadDeadline(conn)
 	return ch
+}
+
+func (s *codexWebsocketSession) hasActiveTurnLocked(conn *websocket.Conn) bool {
+	if s.activeConn != conn || s.activeCh == nil {
+		return false
+	}
+	if !s.activeResponseTerminal {
+		return true
+	}
+	if s.duplexPendingCreates > 0 || s.duplexUnackSteers > 0 {
+		return true
+	}
+	for _, accepted := range s.duplexAcceptedSteers {
+		if accepted.successorID == "" && accepted.parent != s.duplexWaitingParent {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *codexWebsocketSession) hasActiveTurn(conn *websocket.Conn) bool {
+	if s == nil || conn == nil {
+		return false
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.hasActiveTurnLocked(conn)
+}
+
+func (s *codexWebsocketSession) beginDuplexCreate(conn *websocket.Conn) bool {
+	if s == nil || conn == nil {
+		return true
+	}
+	s.activeMu.Lock()
+	wasActive := s.hasActiveTurnLocked(conn)
+	if s.activeConn == conn && s.activeCh != nil {
+		s.duplexPendingCreates++
+	}
+	s.activeMu.Unlock()
+	return wasActive
+}
+
+func (s *codexWebsocketSession) beginDuplexSteer(conn *websocket.Conn) bool {
+	if s == nil || conn == nil {
+		return true
+	}
+	s.activeMu.Lock()
+	wasActive := s.hasActiveTurnLocked(conn)
+	if s.activeConn == conn && s.activeCh != nil {
+		s.duplexUnackSteers++
+	}
+	s.activeMu.Unlock()
+	return wasActive
+}
+
+func (s *codexWebsocketSession) clearDuplexWaitingParent(conn *websocket.Conn) {
+	if s == nil || conn == nil {
+		return
+	}
+	s.activeMu.Lock()
+	if s.activeConn == conn && s.activeCh != nil {
+		s.duplexWaitingParent = ""
+	}
+	s.activeMu.Unlock()
 }
 
 func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
@@ -201,6 +300,12 @@ func (s *codexWebsocketSession) clearActive(conn *websocket.Conn, ch chan codexW
 	}
 	s.activeConn = nil
 	s.activeCh = nil
+	s.activeResponseID = ""
+	s.activeResponseTerminal = false
+	s.duplexPendingCreates = 0
+	s.duplexUnackSteers = 0
+	s.duplexAcceptedSteers = nil
+	s.duplexWaitingParent = ""
 	if s.activeCancel != nil {
 		s.activeCancel()
 	}
@@ -312,6 +417,9 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 		sessionKind := sessionObjectKind(s)
 		log.Debugf("codex websockets: upstream ping received session=%s session_object=%s ping_bytes=%d", sessionID, sessionKind, len(appData))
 		log.Debugf("codex websockets: upstream pong write started session=%s session_object=%s", sessionID, sessionKind)
+		if s.hasActiveTurn(conn) {
+			extendCodexWebsocketReadDeadline(conn)
+		}
 		start := time.Now()
 		// Gorilla websocket allows concurrent WriteControl with WriteMessage.
 		// Avoid writeMu here so keepalive pongs are not starved by long payload writes.
@@ -322,6 +430,12 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 			log.Debugf("codex websockets: upstream pong replied session=%s session_object=%s duration=%v", sessionID, sessionKind, time.Since(start))
 		}
 		return errPong
+	})
+	conn.SetPongHandler(func(string) error {
+		if s.hasActiveTurn(conn) {
+			extendCodexWebsocketReadDeadline(conn)
+		}
+		return nil
 	})
 	defaultCloseHandler := conn.CloseHandler()
 	conn.SetCloseHandler(func(code int, text string) error {
@@ -427,7 +541,7 @@ func closeWebsocketAfterBindFailure(sess *codexWebsocketSession, conn *websocket
 	}
 }
 
-func websocketSessionTargetChanged(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string) bool {
+func websocketSessionTargetChanged(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string, useSIWC ...bool) bool {
 	if sess == nil {
 		return false
 	}
@@ -437,17 +551,17 @@ func websocketSessionTargetChanged(sess *codexWebsocketSession, authID string, w
 	if strings.TrimSpace(sess.authID) == "" && strings.TrimSpace(sess.wsURL) == "" {
 		return false
 	}
-	return !websocketSessionTargetMatches(sess, authID, wsURL, proxyURL)
+	return !websocketSessionTargetMatches(sess, authID, wsURL, proxyURL, useSIWC...)
 }
 
-func existingWebsocketSessionConn(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string) (*websocket.Conn, *websocketConnectionCloser) {
+func existingWebsocketSessionConn(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string, useSIWC ...bool) (*websocket.Conn, *websocketConnectionCloser) {
 	if sess == nil {
 		return nil, nil
 	}
 	sess.connMu.Lock()
 	conn := sess.conn
 	closer := sess.connCloser
-	matches := conn != nil && closer != nil && websocketSessionTargetMatches(sess, authID, wsURL, proxyURL)
+	matches := conn != nil && closer != nil && websocketSessionTargetMatches(sess, authID, wsURL, proxyURL, useSIWC...)
 	sess.connMu.Unlock()
 	if !matches || sess.upstreamDisconnectError(conn) != nil {
 		return nil, nil
@@ -469,13 +583,34 @@ func (s *codexWebsocketSession) effectiveConfig(authID string, fallback *config.
 	return fallback
 }
 
-func websocketSessionTargetMatches(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string) bool {
+func websocketSessionTargetMatches(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string, useSIWC ...bool) bool {
+	if len(useSIWC) > 0 && sess.useSIWC != useSIWC[0] {
+		return false
+	}
 	return strings.TrimSpace(sess.authID) == strings.TrimSpace(authID) &&
 		strings.TrimSpace(sess.wsURL) == strings.TrimSpace(wsURL) &&
 		strings.TrimSpace(sess.proxyURL) == strings.TrimSpace(proxyURL)
 }
 
-func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string) (*websocket.Conn, *websocketConnectionCloser, string, string, cliproxyexecutor.ExecutionLifecycle) {
+func codexWebsocketRequestUsesSIWC(ctx context.Context, auth *cliproxyauth.Auth, headers http.Header, explicitUseSIWC ...bool) bool {
+	if len(explicitUseSIWC) > 0 {
+		return explicitUseSIWC[0]
+	}
+	if !codexUseSIWC(auth) {
+		return false
+	}
+	if headers != nil {
+		if authHeader := strings.TrimSpace(headers.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+			tok := strings.TrimSpace(authHeader[len("Bearer "):])
+			if siwcTok := codexSIWCAccessToken(auth); siwcTok != "" && tok != "" {
+				return tok == siwcTok
+			}
+		}
+	}
+	return codexUseSIWCForRequest(ctx, auth, headers)
+}
+
+func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string, useSIWC ...bool) (*websocket.Conn, *websocketConnectionCloser, string, string, cliproxyexecutor.ExecutionLifecycle) {
 	if sess == nil {
 		return nil, nil, "", "", nil
 	}
@@ -483,7 +618,7 @@ func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID st
 	sess.connMu.Lock()
 	defer sess.connMu.Unlock()
 	conn := sess.conn
-	if conn == nil || websocketSessionTargetMatches(sess, authID, wsURL, proxyURL) {
+	if conn == nil || websocketSessionTargetMatches(sess, authID, wsURL, proxyURL, useSIWC...) {
 		return nil, nil, "", "", nil
 	}
 
@@ -497,6 +632,7 @@ func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID st
 	sess.connCloser = nil
 	sess.connCfg = nil
 	sess.hasConnCfg = false
+	sess.useSIWC = false
 	sess.multiAgentV2OptimizedConn = nil
 	if sess.readerConn == conn {
 		sess.readerConn = nil
@@ -511,6 +647,7 @@ func configureRawCodexWebsocketConn(conn *websocket.Conn, authID string, wsURL s
 	conn.SetPingHandler(func(appData string) error {
 		log.Debugf("codex websockets: upstream ping received session= session_object=none ping_bytes=%d", len(appData))
 		log.Debugf("codex websockets: upstream pong write started session= session_object=none")
+		extendCodexWebsocketReadDeadline(conn)
 		start := time.Now()
 		errPong := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
 		if errPong != nil {
@@ -519,6 +656,10 @@ func configureRawCodexWebsocketConn(conn *websocket.Conn, authID string, wsURL s
 			log.Debugf("codex websockets: upstream pong replied session= session_object=none duration=%v", time.Since(start))
 		}
 		return errPong
+	})
+	conn.SetPongHandler(func(string) error {
+		extendCodexWebsocketReadDeadline(conn)
+		return nil
 	})
 }
 
@@ -594,6 +735,10 @@ func (s *codexWebsocketSession) notifyUpstreamDisconnect(err error) {
 	if s == nil {
 		return
 	}
+	if cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+		// The active turn reports it; an idle loss ends no turn and keeps the downstream socket.
+		return
+	}
 	s.upstreamDisconnectOnce.Do(func() {
 		if s.upstreamDisconnectCh == nil {
 			return
@@ -661,6 +806,10 @@ func (e *CodexWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-cha
 }
 
 func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
+	return e.ensureUpstreamConnWithSIWC(ctx, auth, sess, authID, wsURL, headers, codexWebsocketRequestUsesSIWC(ctx, auth, headers))
+}
+
+func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header, useSIWC bool) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
 	if sess == nil {
 		conn, closer, resp, err := e.dialCodexWebsocket(ctx, auth, wsURL, headers)
 		if conn != nil {
@@ -668,9 +817,8 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *
 		}
 		return conn, closer, resp, err
 	}
-
 	proxyURL := executionProxyURL(ctx, sess.effectiveConfig(authID, e.cfg), auth)
-	if staleConn, staleCloser, staleAuthID, staleWSURL, staleLifecycle := detachMismatchedWebsocketSessionConn(sess, authID, wsURL, proxyURL); staleConn != nil {
+	if staleConn, staleCloser, staleAuthID, staleWSURL, staleLifecycle := detachMismatchedWebsocketSessionConn(sess, authID, wsURL, proxyURL, useSIWC); staleConn != nil {
 		staleLastEvent := sess.getLastEventType(staleConn)
 		logCodexWebsocketDisconnectedWithLastEvent(sess, sess.sessionID, staleAuthID, staleWSURL, "target_changed", staleLastEvent, nil)
 		if staleCloser != nil {
@@ -699,6 +847,9 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *
 		logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, true)
 		return conn, closer, nil, nil
 	}
+	if errLoss := cliproxyexecutor.WebsocketInputLossError(ctx); errLoss != nil {
+		return nil, nil, nil, errLoss
+	}
 
 	dialProxyURL := executionProxyURL(ctx, e.cfg, auth)
 	conn, closer, resp, errDial := e.dialCodexWebsocket(ctx, auth, wsURL, headers)
@@ -707,7 +858,7 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *
 	}
 
 	sess.connMu.Lock()
-	if sess.conn != nil {
+	if sess.conn != nil && websocketSessionTargetMatches(sess, authID, wsURL, dialProxyURL, useSIWC) {
 		previous := sess.conn
 		previousCloser := sess.connCloser
 		sess.connMu.Unlock()
@@ -725,6 +876,7 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *
 	sess.wsURL = wsURL
 	sess.authID = authID
 	sess.proxyURL = dialProxyURL
+	sess.useSIWC = useSIWC
 	sess.readerConn = conn
 	sess.connMu.Unlock()
 
@@ -739,14 +891,26 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 		return
 	}
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+		extendCodexWebsocketReadDeadline(conn)
 		msgType, payload, errRead := conn.ReadMessage()
 		if errRead != nil {
+			sess.connMu.Lock()
+			recoverTransport := sess.recoverTransport
+			sess.connMu.Unlock()
+			if recoverTransport {
+				errRead = codexWebsocketTurnTransportError(errRead)
+			}
 			sess.markTerminalError(conn, errRead)
 			invalidate := func() {
 				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
 			}
 			invalidated := false
+			if cliproxyexecutor.IsUpstreamWebsocketTurnError(errRead) {
+				// Drop the dead connection before the turn error is visible, so the next
+				// create reconnects instead of writing to it.
+				invalidate()
+				invalidated = true
+			}
 			ch, done := sess.activeForConn(conn)
 			if ch != nil {
 				invalidated = sendTerminalWebsocketRead(ch, done, codexWebsocketRead{conn: conn, err: errRead}, invalidate)
@@ -785,19 +949,117 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 
 		payload = bytes.TrimSpace(payload)
 		if len(payload) > 0 {
-			eventType := gjson.GetBytes(payload, "type").String()
+			eventType := strings.Clone(ojson.GetBytesNoCopy(payload, "type").String())
 			if eventType != "" {
 				sess.setLastEventType(conn, eventType)
 			}
-			// Record terminal IDs before delivery: downstream may still be
-			// processing this turn after its active read channel is cleared.
-			responseID := gjson.GetBytes(payload, "response.id")
-			if isTerminalEvent(eventType) && eventType != "error" && responseID.Type == gjson.String && responseID.String() != "" {
+			// Track the running response before delivery: downstream may
+			// still be processing this turn after its active read channel is
+			// cleared, and interrupts arriving after the completion must not
+			// forward while teardown is still pending. Terminal events only
+			// end their own response; a duplex socket can reject a queued
+			// create while another response is still running.
+			//
+			// Failure events (error, response.failed) use the duplex
+			// attribution shapes: an explicit response id (response.id or
+			// top-level response_id) ends only that response, while an
+			// id-less failure ends the running one. Success terminals only
+			// carry response.id, and one without an id is left unattributed,
+			// as before.
+			effectiveEventType := eventType
+			if effectiveEventType == "" {
+				effectiveEventType = helps.CodexResponseEventType(payload)
+			}
+			responseID := strings.Clone(ojson.GetBytesNoCopy(payload, "response.id").String())
+			if effectiveEventType == "response.created" {
+				parent := strings.Clone(ojson.GetBytesNoCopy(payload, "response.previous_response_id").String())
 				sess.activeMu.Lock()
-				if sess.responseStateConn == conn {
-					sess.terminalResponseIDs[responseID.String()] = struct{}{}
+				if sess.responseStateConn == conn && sess.activeConn == conn && sess.activeCh != nil {
+					if parent == "" {
+						parent = sess.activeResponseID
+					}
+					if responseID != "" {
+						sess.activeResponseID = responseID
+						sess.activeResponseTerminal = false
+					}
+					if sess.duplexPendingCreates > 0 {
+						sess.duplexPendingCreates--
+					}
+					sess.duplexWaitingParent = ""
+					for id, accepted := range sess.duplexAcceptedSteers {
+						if accepted.parent == parent && accepted.successorID == "" {
+							accepted.successorID = responseID
+							sess.duplexAcceptedSteers[id] = accepted
+						}
+					}
 				}
 				sess.activeMu.Unlock()
+			} else if strings.HasPrefix(effectiveEventType, "response.steer.") {
+				steerID := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.id").String())
+				steerParent := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.previous_response_id").String())
+				sess.activeMu.Lock()
+				if sess.responseStateConn == conn && sess.activeConn == conn && sess.activeCh != nil {
+					if steerParent == "" {
+						steerParent = sess.activeResponseID
+					}
+					switch effectiveEventType {
+					case "response.steer.accepted":
+						if sess.duplexUnackSteers > 0 {
+							sess.duplexUnackSteers--
+						}
+						if sess.duplexAcceptedSteers == nil {
+							sess.duplexAcceptedSteers = make(map[string]codexDuplexAcceptedSteer)
+						}
+						sess.duplexAcceptedSteers[steerID] = codexDuplexAcceptedSteer{parent: steerParent}
+					case "response.steer.failed":
+						if _, accepted := sess.duplexAcceptedSteers[steerID]; accepted {
+							delete(sess.duplexAcceptedSteers, steerID)
+						} else if sess.duplexUnackSteers > 0 {
+							sess.duplexUnackSteers--
+						}
+					case "response.steer.pending":
+						sess.duplexWaitingParent = steerParent
+					}
+				}
+				sess.activeMu.Unlock()
+			} else if isTerminalEvent(effectiveEventType) {
+				failure := effectiveEventType == "error" || effectiveEventType == "response.failed"
+				if failure && responseID == "" {
+					responseID = strings.Clone(ojson.GetBytesNoCopy(payload, "response_id").String())
+				}
+				if responseID != "" || failure {
+					sess.activeMu.Lock()
+					if sess.responseStateConn == conn {
+						runningActive := sess.activeResponseID != "" && !sess.activeResponseTerminal
+						terminalID := responseID
+						if terminalID == "" && runningActive {
+							// Id-less failure: the running response ended.
+							terminalID = sess.activeResponseID
+						}
+						if terminalID != "" && effectiveEventType != "error" {
+							// Match the pre-existing terminal-ID recording,
+							// which never covered error events.
+							sess.terminalResponseIDs[terminalID] = struct{}{}
+						}
+						if runningActive && terminalID != "" && sess.activeResponseID == terminalID {
+							sess.activeResponseTerminal = true
+						} else if failure {
+							if sess.duplexPendingCreates > 0 {
+								sess.duplexPendingCreates--
+							} else if sess.activeResponseID == "" {
+								sess.activeResponseTerminal = true
+							}
+						}
+						if terminalID != "" {
+							for id, accepted := range sess.duplexAcceptedSteers {
+								if accepted.successorID == terminalID {
+									delete(sess.duplexAcceptedSteers, id)
+								}
+							}
+						}
+					}
+					sess.activeMu.Unlock()
+				}
 			}
 		}
 
@@ -835,6 +1097,8 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 		return
 	}
 	lifecycle := sess.lifecycle
+	turnContext := sess.turnContext
+	sess.turnContext = nil
 	closer := sess.connCloser
 	sess.lifecycle = nil
 	sess.lifecycleModel = ""
@@ -845,6 +1109,9 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 	sess.multiAgentV2OptimizedConn = nil
 	if sess.readerConn == conn {
 		sess.readerConn = nil
+	}
+	if cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+		cliproxyexecutor.NotifyWebsocketInputLoss(turnContext)
 	}
 	sess.connMu.Unlock()
 
@@ -859,7 +1126,12 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 		}
 	}
 	if lifecycle != nil {
-		lifecycle.End(reason)
+		if owner, ok := lifecycle.(interface{ EndWebsocketTurn(context.Context, string) }); ok && cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+			// The lost turn's attempt must survive to deliver its error to the client.
+			owner.EndWebsocketTurn(turnContext, reason)
+		} else {
+			lifecycle.End(reason)
+		}
 	}
 }
 

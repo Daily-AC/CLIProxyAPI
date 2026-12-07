@@ -18,7 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
+	gjson "github.com/MoeForge/moego/ojson"
 	"golang.org/x/crypto/bcrypt"
 )
 

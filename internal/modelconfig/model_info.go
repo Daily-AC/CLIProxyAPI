@@ -19,8 +19,17 @@ func ResolveModelInfo(name, modelType string, support *registry.ThinkingSupport)
 	}
 	info.ID = trimmedName
 	info.Type = strings.TrimSpace(modelType)
+	// An endpoint belongs to its provider even when several providers use the same model ID.
+	route := registry.LookupStaticModelInfoByChannel(baseName, info.Type)
+	info.SupportsDecisions = route != nil && route.SupportsDecisions
 	if support != nil {
-		info.Thinking = NormalizeThinkingSupport(support)
+		normalized := NormalizeThinkingSupport(support)
+		// Configured levels replace the catalog entry, but the way a known model
+		// turns thinking off is an upstream API fact, not a level choice.
+		if normalized.DisableType == "" && info.Thinking != nil {
+			normalized.DisableType = info.Thinking.DisableType
+		}
+		info.Thinking = normalized
 	}
 	info.UserDefined = false
 	return info

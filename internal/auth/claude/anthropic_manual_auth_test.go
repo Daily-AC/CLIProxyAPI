@@ -82,8 +82,8 @@ func TestGenerateAuthURLKeepsLocalCallbackFlow(t *testing.T) {
 	if got := parsed.Query().Get("redirect_uri"); got != RedirectURI {
 		t.Fatalf("redirect_uri = %q, want %q", got, RedirectURI)
 	}
-	if got := parsed.Query().Get("scope"); got != ClaudeOAuthScope {
-		t.Fatalf("scope = %q, want %q", got, ClaudeOAuthScope)
+	if got := parsed.Query().Get("scope"); got != claudeOAuthAuthorizeScope {
+		t.Fatalf("scope = %q, want %q", got, claudeOAuthAuthorizeScope)
 	}
 }
 

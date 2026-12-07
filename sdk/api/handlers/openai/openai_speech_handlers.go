@@ -2,17 +2,17 @@ package openai
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -62,17 +62,17 @@ func (h *OpenAIAPIHandler) handleXAISpeech(c *gin.Context, allowCompat bool) {
 		return
 	}
 
-	requested := strings.TrimSpace(gjson.GetBytes(raw, "model").String())
+	requested := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(raw, "model").String()))
 	var model, format string
 	var payload []byte
 	compat := allowCompat && handlers.IsOpenAICompatSpeechModel(requested)
 	if compat {
-		if !gjson.ValidBytes(raw) {
+		if !ojson.ValidBytes(raw) {
 			writeSpeechError(c, http.StatusBadRequest, "body must be valid JSON")
 			return
 		}
 		model, payload = requested, raw
-		format = strings.ToLower(strings.TrimSpace(gjson.GetBytes(raw, "response_format").String()))
+		format = strings.Clone(strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(raw, "response_format").String())))
 	} else {
 		routed, ok := speechRoutingModel(requested)
 		if !ok {
@@ -150,12 +150,14 @@ func speechModelBase(model string) string {
 }
 
 func buildXAISpeechPayload(raw []byte) ([]byte, string, error) {
-	if !gjson.ValidBytes(raw) {
+	if !ojson.ValidBytes(raw) {
 		return nil, "", errors.New("body must be valid JSON")
 	}
-	text := strings.TrimSpace(gjson.GetBytes(raw, "input").String())
+	var fieldsBuf [6]ojson.Result
+	fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], raw, "input", "text", "voice", "voice_id", "language", "speed")
+	text := strings.TrimSpace(fields[0].String())
 	if text == "" {
-		text = strings.TrimSpace(gjson.GetBytes(raw, "text").String())
+		text = strings.TrimSpace(fields[1].String())
 	}
 	if text == "" {
 		return nil, "", errors.New("input is required")
@@ -164,11 +166,11 @@ func buildXAISpeechPayload(raw []byte) ([]byte, string, error) {
 		return nil, "", errors.New("input is longer than 60000 characters")
 	}
 
-	voice := strings.TrimSpace(gjson.GetBytes(raw, "voice").String())
+	voice := strings.TrimSpace(fields[2].String())
 	if voice == "" {
-		voice = gjson.GetBytes(raw, "voice_id").String()
+		voice = fields[3].String()
 	}
-	language := strings.TrimSpace(gjson.GetBytes(raw, "language").String())
+	language := strings.TrimSpace(fields[4].String())
 	if language == "" {
 		language = "auto"
 	}
@@ -177,7 +179,7 @@ func buildXAISpeechPayload(raw []byte) ([]byte, string, error) {
 		"voice_id": mapXAISpeechVoice(voice),
 		"language": language,
 	}
-	if speed := gjson.GetBytes(raw, "speed"); speed.Exists() && speed.Type == gjson.Number && speed.Float() > 0 {
+	if speed := fields[5]; speed.Exists() && speed.Type == ojson.Number && speed.Float() > 0 {
 		body["speed"] = speed.Float()
 	}
 	format, output, err := speechOutputFormat(raw)
@@ -202,16 +204,18 @@ func mapXAISpeechVoice(voice string) string {
 	if mapped, ok := openAISpeechVoices[voice]; ok {
 		return mapped
 	}
-	return voice
+	return strings.Clone(voice)
 }
 
 func speechOutputFormat(raw []byte) (string, map[string]any, error) {
-	responseFormat := strings.ToLower(strings.TrimSpace(gjson.GetBytes(raw, "response_format").String()))
+	var fieldsBuf [2]ojson.Result
+	fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], raw, "response_format", "output_format")
+	responseFormat := strings.ToLower(strings.TrimSpace(fields[0].String()))
 	if responseFormat != "" {
 		format, output, err := speechCodecFormat(responseFormat, defaultXAISpeechSampleRate)
 		return format, output, err
 	}
-	native := gjson.GetBytes(raw, "output_format")
+	native := fields[1]
 	if !native.Exists() {
 		return "mp3", nil, nil
 	}
@@ -220,7 +224,7 @@ func speechOutputFormat(raw []byte) (string, map[string]any, error) {
 	}
 	codec := strings.ToLower(strings.TrimSpace(native.Get("codec").String()))
 	sampleRate := defaultXAISpeechSampleRate
-	if rate := native.Get("sample_rate"); rate.Exists() && rate.Type == gjson.Number && rate.Float() > 0 {
+	if rate := native.Get("sample_rate"); rate.Exists() && rate.Type == ojson.Number && rate.Float() > 0 {
 		sampleRate = int(rate.Float())
 	}
 	return speechCodecFormat(codec, sampleRate)
@@ -230,11 +234,16 @@ func speechCodecFormat(codec string, sampleRate int) (string, map[string]any, er
 	switch codec {
 	case "", "mp3":
 		return "mp3", nil, nil
-	case "wav", "pcm":
+	case "wav":
 		if sampleRate <= 0 {
 			sampleRate = defaultXAISpeechSampleRate
 		}
-		return codec, map[string]any{"codec": codec, "sample_rate": sampleRate}, nil
+		return "wav", map[string]any{"codec": "wav", "sample_rate": sampleRate}, nil
+	case "pcm":
+		if sampleRate <= 0 {
+			sampleRate = defaultXAISpeechSampleRate
+		}
+		return "pcm", map[string]any{"codec": "pcm", "sample_rate": sampleRate}, nil
 	default:
 		return "", nil, errors.New("response_format must be mp3, wav, or pcm")
 	}

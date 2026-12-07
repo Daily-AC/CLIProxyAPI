@@ -27,6 +27,10 @@ type fakeClaudeOAuthService struct {
 	exchanged chan claudeCodeExchange
 }
 
+func (f *fakeClaudeOAuthService) ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes) (*claude.ClaudeAuthBundle, error) {
+	return f.ExchangeCodeForTokensWithRedirect(ctx, code, state, claude.RedirectURI, pkceCodes)
+}
+
 func (f *fakeClaudeOAuthService) ExchangeCodeForTokensWithRedirect(_ context.Context, code, state, redirectURI string, _ *claude.PKCECodes) (*claude.ClaudeAuthBundle, error) {
 	f.exchanged <- claudeCodeExchange{code: code, state: state, redirectURI: redirectURI}
 	return &claude.ClaudeAuthBundle{
@@ -95,8 +99,8 @@ func TestClaudeOAuthV8FlowCompletes(t *testing.T) {
 			handler := NewHandlerWithoutConfigFilePath(cfg, nil)
 			service := &fakeClaudeOAuthService{exchanged: make(chan claudeCodeExchange, 1)}
 			originalFactory := newClaudeOAuthService
-			newClaudeOAuthService = func(cfg *config.Config) claudeOAuthService {
-				service.ClaudeAuth = claude.NewClaudeAuth(cfg)
+			newClaudeOAuthService = func(cfg *config.Config, proxyURL string) claudeOAuthService {
+				service.ClaudeAuth = claude.NewClaudeAuthWithProxyURL(cfg, proxyURL)
 				return service
 			}
 			t.Cleanup(func() { newClaudeOAuthService = originalFactory })

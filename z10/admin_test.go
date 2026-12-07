@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
+	gjson "github.com/MoeForge/moego/ojson"
 )
 
 func adminRequest(engine *gin.Engine, path, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {

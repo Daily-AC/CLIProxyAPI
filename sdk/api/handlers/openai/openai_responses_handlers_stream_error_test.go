@@ -480,6 +480,12 @@ func TestForwardResponsesStreamExposesTerminalErrors(t *testing.T) {
 			wantExposed: true,
 		},
 		{
+			name:        "bio policy behind bad gateway status",
+			status:      http.StatusBadGateway,
+			message:     `{"error":{"code":"bio_policy","message":"This content was flagged for possible biological risk.","param":null,"type":"invalid_request"},"sequence_number":7}`,
+			wantExposed: true,
+		},
+		{
 			name:        "context length exceeded behind bad gateway status",
 			status:      http.StatusBadGateway,
 			message:     `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window."}}`,
@@ -566,6 +572,150 @@ func TestForwardResponsesStreamUsesResponseFailedForCodex(t *testing.T) {
 	}
 	if !strings.Contains(body, `"type":"invalid_request"`) || !strings.Contains(body, `"code":"cyber_policy"`) {
 		t.Fatalf("missing nested Codex error detail: %q", body)
+	}
+}
+
+func TestForwardResponsesStreamUsesResponseFailedForCodexHeadersWithCustomOriginator(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		customOriginator = "T3 Code"
+		customUserAgent  = "T3 Code/0.170.0 (Mac OS 27.2.1; arm64) unknown (T3 Code; 0.1.12)"
+		windowID         = "01a22161-0000-7000-8000-000000000000:0"
+		turnMetadata     = `{"installation_id":"inst-1","session_id":"sess-1","thread_id":"thread-1"}`
+	)
+
+	cases := []struct {
+		name          string
+		headers       map[string]string
+		wantFailedEvt bool
+	}{
+		{
+			name: "window id header with custom originator",
+			headers: map[string]string{
+				"Originator":        customOriginator,
+				"User-Agent":        customUserAgent,
+				"X-Codex-Window-Id": windowID,
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "turn metadata header with custom originator",
+			headers: map[string]string{
+				"Originator":            customOriginator,
+				"User-Agent":            customUserAgent,
+				"X-Codex-Turn-Metadata": turnMetadata,
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "both codex headers with custom originator",
+			headers: map[string]string{
+				"Originator":            customOriginator,
+				"User-Agent":            customUserAgent,
+				"X-Codex-Window-Id":     windowID,
+				"X-Codex-Turn-Metadata": turnMetadata,
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "blank codex headers with custom originator",
+			headers: map[string]string{
+				"Originator":            customOriginator,
+				"User-Agent":            customUserAgent,
+				"X-Codex-Window-Id":     "   ",
+				"X-Codex-Turn-Metadata": "\t",
+			},
+			wantFailedEvt: false,
+		},
+		{
+			name: "custom originator without codex headers",
+			headers: map[string]string{
+				"Originator": customOriginator,
+				"User-Agent": customUserAgent,
+			},
+			wantFailedEvt: false,
+		},
+	}
+
+	assertOutcome := func(t *testing.T, body string, wantFailedEvt bool) {
+		t.Helper()
+		if wantFailedEvt {
+			if !strings.Contains(body, "event: response.failed") {
+				t.Fatalf("missing response.failed event: %q", body)
+			}
+			if strings.Contains(body, "event: error") {
+				t.Fatalf("unexpected bare error event for Codex client: %q", body)
+			}
+		} else {
+			if !strings.Contains(body, "event: error") {
+				t.Fatalf("missing error event for non-Codex client: %q", body)
+			}
+			if strings.Contains(body, "event: response.failed") {
+				t.Fatalf("unexpected response.failed event for non-Codex client: %q", body)
+			}
+		}
+		if !strings.Contains(body, `"code":"cyber_policy"`) {
+			t.Fatalf("missing nested cyber_policy error detail: %q", body)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/upstream_sse_error_frame", func(t *testing.T) {
+			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+			h := NewOpenAIResponsesAPIHandler(base)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			for k, v := range tc.headers {
+				c.Request.Header.Set(k, v)
+			}
+
+			flusher, ok := c.Writer.(http.Flusher)
+			if !ok {
+				t.Fatal("expected gin writer to implement http.Flusher")
+			}
+
+			data := make(chan []byte, 3)
+			data <- []byte("event: response.created\ndata: " + `{"type":"response.created","sequence_number":0,"response":{"id":"resp_test","object":"response","status":"in_progress","model":"gpt-6.2-sol","output":[]}}` + "\n\n")
+			data <- []byte("event: response.in_progress\ndata: " + `{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_test","object":"response","status":"in_progress","model":"gpt-6.2-sol","output":[]}}` + "\n\n")
+			data <- []byte("event: error\ndata: " + `{"type":"error","sequence_number":2,"error":{"message":"This content was flagged for possible cybersecurity risk.","type":"invalid_request","param":null,"code":"cyber_policy"}}` + "\n\n")
+			close(data)
+			errs := make(chan *interfaces.ErrorMessage)
+			close(errs)
+
+			h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
+			assertOutcome(t, recorder.Body.String(), tc.wantFailedEvt)
+		})
+
+		t.Run(tc.name+"/error_channel", func(t *testing.T) {
+			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+			h := NewOpenAIResponsesAPIHandler(base)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			for k, v := range tc.headers {
+				c.Request.Header.Set(k, v)
+			}
+
+			flusher, ok := c.Writer.(http.Flusher)
+			if !ok {
+				t.Fatal("expected gin writer to implement http.Flusher")
+			}
+
+			data := make(chan []byte)
+			errs := make(chan *interfaces.ErrorMessage, 1)
+			errs <- &interfaces.ErrorMessage{
+				StatusCode: http.StatusBadRequest,
+				Error:      errors.New(`{"error":{"type":"invalid_request","code":"cyber_policy","message":"blocked"}}`),
+			}
+			close(errs)
+
+			h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
+			assertOutcome(t, recorder.Body.String(), tc.wantFailedEvt)
+		})
 	}
 }
 
@@ -900,6 +1050,14 @@ type preFTKeepAliveResponsesExecutor struct {
 	chunks chan coreexecutor.StreamChunk
 }
 
+type preFTStatusError struct {
+	status int
+	msg    string
+}
+
+func (e preFTStatusError) Error() string   { return e.msg }
+func (e preFTStatusError) StatusCode() int { return e.status }
+
 func (*preFTKeepAliveResponsesExecutor) Identifier() string { return "pre-ft-keepalive-responses" }
 
 func (*preFTKeepAliveResponsesExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
@@ -1076,6 +1234,72 @@ func TestResponsesHandlerSendKeepAliveBeforeFT(t *testing.T) {
 		}
 	})
 
+	t.Run("enabled maps Claude prompt is too long after keepalive to response.failed context_length_exceeded", func(t *testing.T) {
+		tickChan := make(chan time.Time)
+		restore := handlers.SetStreamingKeepAliveTickerFactoryForTest(func(time.Duration) (<-chan time.Time, func()) {
+			return tickChan, func() {}
+		})
+		defer restore()
+
+		chunks := make(chan coreexecutor.StreamChunk, 1)
+		executor := &preFTKeepAliveResponsesExecutor{chunks: chunks}
+		manager := coreauth.NewManager(nil, nil, nil)
+		manager.RegisterExecutor(executor)
+		model := "pre-ft-keepalive-prompt-too-long-responses-model"
+		auth := &coreauth.Auth{ID: "pre-ft-keepalive-prompt-too-long-responses-auth", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			t.Fatalf("register auth: %v", errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+		})
+
+		go func() {
+			tickChan <- time.Unix(1, 0)
+			tickChan <- time.Unix(2, 0)
+			chunks <- coreexecutor.StreamChunk{
+				Err: preFTStatusError{
+					status: http.StatusBadRequest,
+					msg:    `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`,
+				},
+			}
+			close(chunks)
+		}()
+
+		base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+			Streaming: sdkconfig.StreamingConfig{
+				KeepAliveSeconds:      10,
+				SendKeepAliveBeforeFT: true,
+			},
+		}, manager)
+		h := NewOpenAIResponsesAPIHandler(base)
+		router := gin.New()
+		router.POST("/v1/responses", h.Responses)
+		request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader("{\"model\":\""+model+"\",\"input\":\"hi\",\"stream\":true}"))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("User-Agent", "codex_cli_rs/0.1.0")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 after keepalive commits SSE; body=%q", recorder.Code, recorder.Body.String())
+		}
+		body := recorder.Body.String()
+		if !strings.Contains(body, ": keep-alive\n\n") {
+			t.Fatalf("initial keepalive missing: %q", body)
+		}
+		if !strings.Contains(body, "event: response.failed") {
+			t.Fatalf("missing response.failed event: %q", body)
+		}
+		if !strings.Contains(body, `"code":"context_length_exceeded"`) {
+			t.Fatalf("response.failed missing context_length_exceeded code: %q", body)
+		}
+		if !strings.Contains(body, `"type":"invalid_request_error"`) || !strings.Contains(body, "prompt is too long: 210000 tokens") {
+			t.Fatalf("response.failed missing prompt is too long detail: %q", body)
+		}
+	})
+
 	t.Run("disabled by default does not create pre-FT ticker even when keepalive-seconds > 0", func(t *testing.T) {
 		ch, stop := handlers.NewPreFirstTokenKeepAliveTicker(&sdkconfig.SDKConfig{
 			Streaming: sdkconfig.StreamingConfig{
@@ -1088,4 +1312,23 @@ func TestResponsesHandlerSendKeepAliveBeforeFT(t *testing.T) {
 			t.Fatal("expected nil pre-FT keepalive channel when send-keepalive-before-ft is false")
 		}
 	})
+}
+
+func TestResponsesSSEPayloadErrorMessage_ImageGenerationUserErrorMapsToBadRequest(t *testing.T) {
+	payloads := [][]byte{
+		[]byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"image_generation_user_error","code":"invalid_value","message":"Complexity 'medium' is not supported for this image model.","param":"complexity"}}}`),
+		[]byte(`{"type":"error","error":{"type":"image_generation_user_error","code":"invalid_value","message":"Complexity 'medium' is not supported for this image model.","param":"complexity"}}`),
+	}
+	for _, payload := range payloads {
+		errMsg := responsesSSEPayloadErrorMessage(payload)
+		if errMsg == nil {
+			t.Fatalf("expected non-nil ErrorMessage for %s", payload)
+		}
+		if errMsg.StatusCode != http.StatusBadRequest {
+			t.Fatalf("StatusCode = %d, want %d for payload %s", errMsg.StatusCode, http.StatusBadRequest, payload)
+		}
+		if !strings.Contains(errMsg.Error.Error(), "/v1/images/generations") || !strings.Contains(errMsg.Error.Error(), "gpt-5.4-mini") {
+			t.Fatalf("expected remediation guidance in error message, got %q", errMsg.Error.Error())
+		}
+	}
 }
