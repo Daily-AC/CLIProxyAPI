@@ -244,6 +244,25 @@ func (a *ClaudeAuthenticator) completeLogin(ctx context.Context, cfg *config.Con
 		return nil, claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, err)
 	}
 
+	record, err := buildClaudeLoginRecord(authSvc, authBundle)
+	if err != nil {
+		return nil, err
+	}
+	// Carry the OAuth proxy onto the credential so refreshes and inference keep the
+	// route that just completed the exchange; both read the per-credential value.
+	if oauthProxyURL := claude.OAuthProxyURL(cfg); oauthProxyURL != "" {
+		record.Metadata["proxy_url"] = oauthProxyURL
+		record.ProxyURL = oauthProxyURL
+	}
+	fmt.Println("Claude authentication successful")
+	if authBundle.APIKey != "" {
+		fmt.Println("Claude API key obtained and stored")
+	}
+
+	return record, nil
+}
+
+func buildClaudeLoginRecord(authSvc *claude.ClaudeAuth, authBundle *claude.ClaudeAuthBundle) (*coreauth.Auth, error) {
 	tokenStorage := authSvc.CreateTokenStorage(authBundle)
 
 	if tokenStorage == nil || tokenStorage.Email == "" {
@@ -272,24 +291,12 @@ func (a *ClaudeAuthenticator) completeLogin(ctx context.Context, cfg *config.Con
 	if len(tokenStorage.DeviceIDs) > 0 {
 		metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
 	}
-	// Carry the OAuth proxy onto the credential so refreshes and inference keep the
-	// route that just completed the exchange; both read the per-credential value.
-	oauthProxyURL := claude.OAuthProxyURL(cfg)
-	if oauthProxyURL != "" {
-		metadata["proxy_url"] = oauthProxyURL
-	}
-
-	fmt.Println("Claude authentication successful")
-	if authBundle.APIKey != "" {
-		fmt.Println("Claude API key obtained and stored")
-	}
 
 	return &coreauth.Auth{
 		ID:       fileName,
-		Provider: a.Provider(),
+		Provider: "claude",
 		FileName: fileName,
 		Storage:  tokenStorage,
 		Metadata: metadata,
-		ProxyURL: oauthProxyURL,
 	}, nil
 }
